@@ -12,6 +12,9 @@
 (define-constant ERR_GUARDIAN_ALREADY_EXISTS (err u110))
 (define-constant ERR_GUARDIAN_NOT_FOUND (err u111))
 (define-constant ERR_INVALID_RECOVERY_THRESHOLD (err u112))
+(define-constant ERR_BATCH_EMPTY (err u113))
+(define-constant ERR_BATCH_TOO_LARGE (err u114))
+(define-constant ERR_BATCH_PARTIAL_FAILURE (err u115))
 
 (define-map identities
   { did: principal }
@@ -88,6 +91,25 @@
 )
 
 (define-data-var next-recovery-id uint u0)
+
+(define-map batch-operations
+  { batch-id: uint }
+  {
+    issuer: principal,
+    total-count: uint,
+    success-count: uint,
+    processed-at: uint,
+    is-completed: bool
+  }
+)
+
+(define-map batch-credentials
+  { batch-id: uint, index: uint }
+  { credential-id: (string-ascii 64) }
+)
+
+(define-data-var next-batch-id uint u0)
+(define-data-var max-batch-size uint u10)
 
 (define-public (create-identity (public-key (string-ascii 64)))
   (let ((caller tx-sender))
@@ -428,6 +450,171 @@
 
 (define-read-only (has-confirmed-recovery (request-id uint) (guardian principal))
   (is-some (map-get? recovery-confirmations { request-id: request-id, guardian: guardian }))
+)
+
+(define-public (batch-issue-credentials
+  (recipients (list 10 {
+    holder: principal,
+    credential-type: (string-ascii 32),
+    data-hash: (string-ascii 64),
+    expires-at: uint
+  }))
+)
+  (let (
+    (issuer tx-sender)
+    (batch-id (var-get next-batch-id))
+    (batch-length (len recipients))
+  )
+    (asserts! (> batch-length u0) ERR_BATCH_EMPTY)
+    (asserts! (<= batch-length (var-get max-batch-size)) ERR_BATCH_TOO_LARGE)
+    (asserts! (is-trusted-issuer issuer) ERR_INVALID_ISSUER)
+    
+    (var-set next-batch-id (+ batch-id u1))
+    
+    (map-set batch-operations
+      { batch-id: batch-id }
+      {
+        issuer: issuer,
+        total-count: batch-length,
+        success-count: u0,
+        processed-at: stacks-block-height,
+        is-completed: false
+      }
+    )
+    
+    (let ((result (fold process-batch-credential recipients { batch-id: batch-id, index: u0, success-count: u0, issuer: issuer })))
+      (map-set batch-operations
+        { batch-id: batch-id }
+        {
+          issuer: issuer,
+          total-count: batch-length,
+          success-count: (get success-count result),
+          processed-at: stacks-block-height,
+          is-completed: true
+        }
+      )
+      (ok { batch-id: batch-id, success-count: (get success-count result), total-count: batch-length })
+    )
+  )
+)
+
+(define-public (batch-revoke-credentials (credential-ids (list 10 (string-ascii 64))))
+  (let (
+    (issuer tx-sender)
+    (batch-length (len credential-ids))
+  )
+    (asserts! (> batch-length u0) ERR_BATCH_EMPTY)
+    (asserts! (<= batch-length (var-get max-batch-size)) ERR_BATCH_TOO_LARGE)
+    
+    (let ((result (fold process-batch-revocation credential-ids { success-count: u0, issuer: issuer })))
+      (ok { success-count: (get success-count result), total-count: batch-length })
+    )
+  )
+)
+
+(define-public (set-max-batch-size (new-size uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> new-size u0) ERR_INVALID_RECOVERY_THRESHOLD)
+    (var-set max-batch-size new-size)
+    (ok true)
+  )
+)
+
+(define-read-only (get-batch-operation (batch-id uint))
+  (map-get? batch-operations { batch-id: batch-id })
+)
+
+(define-read-only (get-batch-credential (batch-id uint) (index uint))
+  (map-get? batch-credentials { batch-id: batch-id, index: index })
+)
+
+(define-read-only (get-max-batch-size)
+  (var-get max-batch-size)
+)
+
+(define-private (process-batch-credential
+  (recipient {
+    holder: principal,
+    credential-type: (string-ascii 32),
+    data-hash: (string-ascii 64),
+    expires-at: uint
+  })
+  (state { batch-id: uint, index: uint, success-count: uint, issuer: principal })
+)
+  (let (
+    (holder (get holder recipient))
+    (credential-type (get credential-type recipient))
+    (data-hash (get data-hash recipient))
+    (expires-at (get expires-at recipient))
+    (issuer (get issuer state))
+    (credential-id (generate-credential-id))
+    (current-index (get index state))
+    (current-success (get success-count state))
+  )
+    (if (and
+          (is-some (map-get? identities { did: holder }))
+          (> expires-at stacks-block-height)
+        )
+      (begin
+        (map-set credentials
+          { credential-id: credential-id }
+          {
+            holder: holder,
+            issuer: issuer,
+            credential-type: credential-type,
+            data-hash: data-hash,
+            issued-at: stacks-block-height,
+            expires-at: expires-at,
+            is-revoked: false
+          }
+        )
+        
+        (map-set holder-credentials
+          { holder: holder, credential-id: credential-id }
+          { exists: true }
+        )
+        
+        (map-set issuer-credentials
+          { issuer: issuer, credential-id: credential-id }
+          { exists: true }
+        )
+        
+        (map-set batch-credentials
+          { batch-id: (get batch-id state), index: current-index }
+          { credential-id: credential-id }
+        )
+        
+        { batch-id: (get batch-id state), index: (+ current-index u1), success-count: (+ current-success u1), issuer: issuer }
+      )
+      { batch-id: (get batch-id state), index: (+ current-index u1), success-count: current-success, issuer: issuer }
+    )
+  )
+)
+
+(define-private (process-batch-revocation
+  (credential-id (string-ascii 64))
+  (state { success-count: uint, issuer: principal })
+)
+  (let (
+    (issuer (get issuer state))
+    (current-success (get success-count state))
+  )
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (if (is-eq (get issuer credential-data) issuer)
+        (begin
+          (map-set credentials
+            { credential-id: credential-id }
+            (merge credential-data { is-revoked: true })
+          )
+          { success-count: (+ current-success u1), issuer: issuer }
+        )
+        { success-count: current-success, issuer: issuer }
+      )
+      { success-count: current-success, issuer: issuer }
+    )
+  )
 )
 
 (define-private (generate-credential-id)
