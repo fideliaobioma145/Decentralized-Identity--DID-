@@ -15,6 +15,11 @@
 (define-constant ERR_BATCH_EMPTY (err u113))
 (define-constant ERR_BATCH_TOO_LARGE (err u114))
 (define-constant ERR_BATCH_PARTIAL_FAILURE (err u115))
+(define-constant ERR_SCHEMA_NOT_FOUND (err u116))
+(define-constant ERR_SCHEMA_ALREADY_EXISTS (err u117))
+(define-constant ERR_INVALID_SCHEMA_FORMAT (err u118))
+(define-constant ERR_SCHEMA_VERSION_MISMATCH (err u119))
+(define-constant ERR_CREDENTIAL_SCHEMA_MISMATCH (err u120))
 
 (define-map identities
   { did: principal }
@@ -110,6 +115,39 @@
 
 (define-data-var next-batch-id uint u0)
 (define-data-var max-batch-size uint u10)
+
+(define-map credential-schemas
+  { schema-id: (string-ascii 32) }
+  {
+    name: (string-ascii 64),
+    description: (string-ascii 256),
+    version: uint,
+    creator: principal,
+    required-fields: (list 5 (string-ascii 32)),
+    field-types: (list 5 (string-ascii 16)),
+    created-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map schema-versions
+  { schema-id: (string-ascii 32), version: uint }
+  {
+    previous-version: uint,
+    created-at: uint,
+    is-deprecated: bool
+  }
+)
+
+(define-map credential-schema-mapping
+  { credential-id: (string-ascii 64) }
+  { 
+    schema-id: (string-ascii 32),
+    schema-version: uint
+  }
+)
+
+(define-data-var next-schema-version uint u1)
 
 (define-public (create-identity (public-key (string-ascii 64)))
   (let ((caller tx-sender))
@@ -614,6 +652,212 @@
       )
       { success-count: current-success, issuer: issuer }
     )
+  )
+)
+
+(define-public (register-credential-schema
+  (schema-id (string-ascii 32))
+  (name (string-ascii 64))
+  (description (string-ascii 256))
+  (required-fields (list 5 (string-ascii 32)))
+  (field-types (list 5 (string-ascii 16)))
+)
+  (let (
+    (creator tx-sender)
+    (current-version (var-get next-schema-version))
+  )
+    (asserts! (is-trusted-issuer creator) ERR_INVALID_ISSUER)
+    (asserts! (is-none (map-get? credential-schemas { schema-id: schema-id })) ERR_SCHEMA_ALREADY_EXISTS)
+    (asserts! (is-eq (len required-fields) (len field-types)) ERR_INVALID_SCHEMA_FORMAT)
+    (asserts! (> (len required-fields) u0) ERR_INVALID_SCHEMA_FORMAT)
+    
+    (map-set credential-schemas
+      { schema-id: schema-id }
+      {
+        name: name,
+        description: description,
+        version: current-version,
+        creator: creator,
+        required-fields: required-fields,
+        field-types: field-types,
+        created-at: stacks-block-height,
+        is-active: true
+      }
+    )
+    
+    (map-set schema-versions
+      { schema-id: schema-id, version: current-version }
+      {
+        previous-version: u0,
+        created-at: stacks-block-height,
+        is-deprecated: false
+      }
+    )
+    
+    (var-set next-schema-version (+ current-version u1))
+    (ok schema-id)
+  )
+)
+
+(define-public (update-credential-schema
+  (schema-id (string-ascii 32))
+  (name (string-ascii 64))
+  (description (string-ascii 256))
+  (required-fields (list 5 (string-ascii 32)))
+  (field-types (list 5 (string-ascii 16)))
+)
+  (let (
+    (creator tx-sender)
+    (current-version (var-get next-schema-version))
+  )
+    (match (map-get? credential-schemas { schema-id: schema-id })
+      schema-data
+      (begin
+        (asserts! (is-eq (get creator schema-data) creator) ERR_NOT_AUTHORIZED)
+        (asserts! (is-eq (len required-fields) (len field-types)) ERR_INVALID_SCHEMA_FORMAT)
+        (asserts! (> (len required-fields) u0) ERR_INVALID_SCHEMA_FORMAT)
+        
+        (let ((previous-version (get version schema-data)))
+          (map-set schema-versions
+            { schema-id: schema-id, version: previous-version }
+            {
+              previous-version: previous-version,
+              created-at: (get created-at schema-data),
+              is-deprecated: true
+            }
+          )
+          
+          (map-set credential-schemas
+            { schema-id: schema-id }
+            {
+              name: name,
+              description: description,
+              version: current-version,
+              creator: creator,
+              required-fields: required-fields,
+              field-types: field-types,
+              created-at: stacks-block-height,
+              is-active: true
+            }
+          )
+          
+          (map-set schema-versions
+            { schema-id: schema-id, version: current-version }
+            {
+              previous-version: previous-version,
+              created-at: stacks-block-height,
+              is-deprecated: false
+            }
+          )
+          
+          (var-set next-schema-version (+ current-version u1))
+          (ok current-version)
+        )
+      )
+      ERR_SCHEMA_NOT_FOUND
+    )
+  )
+)
+
+(define-public (deactivate-credential-schema (schema-id (string-ascii 32)))
+  (let ((creator tx-sender))
+    (match (map-get? credential-schemas { schema-id: schema-id })
+      schema-data
+      (begin
+        (asserts! (is-eq (get creator schema-data) creator) ERR_NOT_AUTHORIZED)
+        (map-set credential-schemas
+          { schema-id: schema-id }
+          (merge schema-data { is-active: false })
+        )
+        (ok true)
+      )
+      ERR_SCHEMA_NOT_FOUND
+    )
+  )
+)
+
+(define-public (issue-schema-credential
+  (holder principal)
+  (schema-id (string-ascii 32))
+  (credential-type (string-ascii 32))
+  (data-hash (string-ascii 64))
+  (expires-at uint)
+)
+  (let (
+    (issuer tx-sender)
+    (credential-id (generate-credential-id))
+  )
+    (asserts! (is-trusted-issuer issuer) ERR_INVALID_ISSUER)
+    (asserts! (is-some (map-get? identities { did: holder })) ERR_IDENTITY_NOT_FOUND)
+    (asserts! (> expires-at stacks-block-height) ERR_CREDENTIAL_EXPIRED)
+    
+    (match (map-get? credential-schemas { schema-id: schema-id })
+      schema-data
+      (begin
+        (asserts! (get is-active schema-data) ERR_SCHEMA_NOT_FOUND)
+        
+        (map-set credentials
+          { credential-id: credential-id }
+          {
+            holder: holder,
+            issuer: issuer,
+            credential-type: credential-type,
+            data-hash: data-hash,
+            issued-at: stacks-block-height,
+            expires-at: expires-at,
+            is-revoked: false
+          }
+        )
+        
+        (map-set credential-schema-mapping
+          { credential-id: credential-id }
+          {
+            schema-id: schema-id,
+            schema-version: (get version schema-data)
+          }
+        )
+        
+        (map-set holder-credentials
+          { holder: holder, credential-id: credential-id }
+          { exists: true }
+        )
+        
+        (map-set issuer-credentials
+          { issuer: issuer, credential-id: credential-id }
+          { exists: true }
+        )
+        
+        (ok credential-id)
+      )
+      ERR_SCHEMA_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-credential-schema (schema-id (string-ascii 32)))
+  (map-get? credential-schemas { schema-id: schema-id })
+)
+
+(define-read-only (get-schema-version (schema-id (string-ascii 32)) (version uint))
+  (map-get? schema-versions { schema-id: schema-id, version: version })
+)
+
+(define-read-only (get-credential-schema-mapping (credential-id (string-ascii 64)))
+  (map-get? credential-schema-mapping { credential-id: credential-id })
+)
+
+(define-read-only (is-schema-active (schema-id (string-ascii 32)))
+  (match (map-get? credential-schemas { schema-id: schema-id })
+    schema-data (get is-active schema-data)
+    false
+  )
+)
+
+(define-read-only (validate-credential-against-schema (credential-id (string-ascii 64)) (schema-id (string-ascii 32)))
+  (match (map-get? credential-schema-mapping { credential-id: credential-id })
+    mapping-data
+    (is-eq (get schema-id mapping-data) schema-id)
+    false
   )
 )
 
