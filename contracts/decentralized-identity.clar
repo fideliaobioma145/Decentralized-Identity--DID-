@@ -20,6 +20,10 @@
 (define-constant ERR_INVALID_SCHEMA_FORMAT (err u118))
 (define-constant ERR_SCHEMA_VERSION_MISMATCH (err u119))
 (define-constant ERR_CREDENTIAL_SCHEMA_MISMATCH (err u120))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u121))
+(define-constant ERR_DELEGATION_EXPIRED (err u122))
+(define-constant ERR_DELEGATION_ALREADY_EXISTS (err u123))
+(define-constant ERR_INVALID_DELEGATION_PERIOD (err u124))
 
 (define-map identities
   { did: principal }
@@ -148,6 +152,27 @@
 )
 
 (define-data-var next-schema-version uint u1)
+
+(define-map credential-delegations
+  { credential-id: (string-ascii 64), delegate: principal }
+  {
+    delegator: principal,
+    granted-at: uint,
+    expires-at: uint,
+    is-active: bool,
+    access-level: (string-ascii 16)
+  }
+)
+
+(define-map delegator-delegations
+  { delegator: principal, credential-id: (string-ascii 64) }
+  { total-delegates: uint }
+)
+
+(define-map delegate-credentials
+  { delegate: principal, credential-id: (string-ascii 64) }
+  { exists: bool }
+)
 
 (define-public (create-identity (public-key (string-ascii 64)))
   (let ((caller tx-sender))
@@ -857,6 +882,162 @@
   (match (map-get? credential-schema-mapping { credential-id: credential-id })
     mapping-data
     (is-eq (get schema-id mapping-data) schema-id)
+    false
+  )
+)
+
+(define-public (delegate-credential-access
+  (credential-id (string-ascii 64))
+  (delegate principal)
+  (expires-at uint)
+  (access-level (string-ascii 16))
+)
+  (let (
+    (delegator tx-sender)
+    (current-delegates (default-to u0 (get total-delegates (map-get? delegator-delegations { delegator: delegator, credential-id: credential-id }))))
+  )
+    (asserts! (is-some (map-get? credentials { credential-id: credential-id })) ERR_CREDENTIAL_NOT_FOUND)
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (begin
+        (asserts! (is-eq (get holder credential-data) delegator) ERR_NOT_AUTHORIZED)
+        (asserts! (not (get is-revoked credential-data)) ERR_CREDENTIAL_REVOKED)
+        (asserts! (> expires-at stacks-block-height) ERR_INVALID_DELEGATION_PERIOD)
+        (asserts! (is-none (map-get? credential-delegations { credential-id: credential-id, delegate: delegate })) ERR_DELEGATION_ALREADY_EXISTS)
+        
+        (map-set credential-delegations
+          { credential-id: credential-id, delegate: delegate }
+          {
+            delegator: delegator,
+            granted-at: stacks-block-height,
+            expires-at: expires-at,
+            is-active: true,
+            access-level: access-level
+          }
+        )
+        
+        (map-set delegator-delegations
+          { delegator: delegator, credential-id: credential-id }
+          { total-delegates: (+ current-delegates u1) }
+        )
+        
+        (map-set delegate-credentials
+          { delegate: delegate, credential-id: credential-id }
+          { exists: true }
+        )
+        
+        (ok true)
+      )
+      ERR_CREDENTIAL_NOT_FOUND
+    )
+  )
+)
+
+(define-public (revoke-delegation
+  (credential-id (string-ascii 64))
+  (delegate principal)
+)
+  (let (
+    (delegator tx-sender)
+    (current-delegates (default-to u0 (get total-delegates (map-get? delegator-delegations { delegator: delegator, credential-id: credential-id }))))
+  )
+    (match (map-get? credential-delegations { credential-id: credential-id, delegate: delegate })
+      delegation-data
+      (begin
+        (asserts! (is-eq (get delegator delegation-data) delegator) ERR_NOT_AUTHORIZED)
+        (asserts! (get is-active delegation-data) ERR_DELEGATION_NOT_FOUND)
+        
+        (map-set credential-delegations
+          { credential-id: credential-id, delegate: delegate }
+          (merge delegation-data { is-active: false })
+        )
+        
+        (map-set delegator-delegations
+          { delegator: delegator, credential-id: credential-id }
+          { total-delegates: (- current-delegates u1) }
+        )
+        
+        (ok true)
+      )
+      ERR_DELEGATION_NOT_FOUND
+    )
+  )
+)
+
+(define-public (revoke-all-delegations (credential-id (string-ascii 64)))
+  (let ((delegator tx-sender))
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (begin
+        (asserts! (is-eq (get holder credential-data) delegator) ERR_NOT_AUTHORIZED)
+        
+        (map-set delegator-delegations
+          { delegator: delegator, credential-id: credential-id }
+          { total-delegates: u0 }
+        )
+        
+        (ok true)
+      )
+      ERR_CREDENTIAL_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (get-delegation
+  (credential-id (string-ascii 64))
+  (delegate principal)
+)
+  (map-get? credential-delegations { credential-id: credential-id, delegate: delegate })
+)
+
+(define-read-only (is-delegated-access-valid
+  (credential-id (string-ascii 64))
+  (delegate principal)
+)
+  (match (map-get? credential-delegations { credential-id: credential-id, delegate: delegate })
+    delegation-data
+    (and
+      (get is-active delegation-data)
+      (> (get expires-at delegation-data) stacks-block-height)
+    )
+    false
+  )
+)
+
+(define-read-only (has-delegated-access
+  (credential-id (string-ascii 64))
+  (delegate principal)
+)
+  (is-some (map-get? delegate-credentials { delegate: delegate, credential-id: credential-id }))
+)
+
+(define-read-only (get-total-delegations
+  (delegator principal)
+  (credential-id (string-ascii 64))
+)
+  (map-get? delegator-delegations { delegator: delegator, credential-id: credential-id })
+)
+
+(define-read-only (verify-delegate-credential-access
+  (credential-id (string-ascii 64))
+  (delegate principal)
+)
+  (match (map-get? credential-delegations { credential-id: credential-id, delegate: delegate })
+    delegation-data
+    (if (and
+          (get is-active delegation-data)
+          (> (get expires-at delegation-data) stacks-block-height)
+        )
+      (match (map-get? credentials { credential-id: credential-id })
+        credential-data
+        (and
+          (not (get is-revoked credential-data))
+          (> (get expires-at credential-data) stacks-block-height)
+        )
+        false
+      )
+      false
+    )
     false
   )
 )
