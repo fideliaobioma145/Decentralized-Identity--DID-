@@ -1048,3 +1048,140 @@
     (int-to-ascii (+ (* stacks-block-height u1000000) nonce))
   )
 )
+
+(define-constant ERR_ENDORSEMENT_NOT_FOUND (err u125))
+(define-constant ERR_ENDORSEMENT_ALREADY_EXISTS (err u126))
+(define-constant ERR_ENDORSEMENT_EXPIRED (err u127))
+
+(define-map credential-endorsements
+  { credential-id: (string-ascii 64), endorser: principal }
+  {
+    endorsement-hash: (string-ascii 64),
+    granted-at: uint,
+    expires-at: uint,
+    is-active: bool
+  }
+)
+
+(define-map endorser-endorsements
+  { endorser: principal, credential-id: (string-ascii 64) }
+  { exists: bool }
+)
+
+(define-map endorsements-count
+  { endorser: principal }
+  { count: uint }
+)
+
+(define-public (endorse-credential
+  (credential-id (string-ascii 64))
+  (endorsement-hash (string-ascii 64))
+  (expires-at uint)
+)
+  (let (
+    (endorser tx-sender)
+    (current-count (default-to u0 (get count (map-get? endorsements-count { endorser: endorser }))))
+  )
+    (match (map-get? credentials { credential-id: credential-id })
+      credential-data
+      (begin
+        (asserts! (not (get is-revoked credential-data)) ERR_CREDENTIAL_REVOKED)
+        (asserts! (> (get expires-at credential-data) stacks-block-height) ERR_CREDENTIAL_EXPIRED)
+        (asserts! (is-none (map-get? credential-endorsements { credential-id: credential-id, endorser: endorser })) ERR_ENDORSEMENT_ALREADY_EXISTS)
+        (asserts! (> expires-at stacks-block-height) ERR_ENDORSEMENT_EXPIRED)
+        (map-set credential-endorsements
+          { credential-id: credential-id, endorser: endorser }
+          {
+            endorsement-hash: endorsement-hash,
+            granted-at: stacks-block-height,
+            expires-at: expires-at,
+            is-active: true
+          }
+        )
+        (map-set endorser-endorsements
+          { endorser: endorser, credential-id: credential-id }
+          { exists: true }
+        )
+        (map-set endorsements-count
+          { endorser: endorser }
+          { count: (+ current-count u1) }
+        )
+        (ok true)
+      )
+      ERR_CREDENTIAL_NOT_FOUND
+    )
+  )
+)
+
+(define-public (revoke-endorsement (credential-id (string-ascii 64)))
+  (let (
+    (endorser tx-sender)
+    (current-count (default-to u0 (get count (map-get? endorsements-count { endorser: endorser }))))
+  )
+    (match (map-get? credential-endorsements { credential-id: credential-id, endorser: endorser })
+      endorsement-data
+      (begin
+        (asserts! (get is-active endorsement-data) ERR_ENDORSEMENT_NOT_FOUND)
+        (map-set credential-endorsements
+          { credential-id: credential-id, endorser: endorser }
+          (merge endorsement-data { is-active: false })
+        )
+        (map-set endorser-endorsements
+          { endorser: endorser, credential-id: credential-id }
+          { exists: false }
+        )
+        (map-set endorsements-count
+          { endorser: endorser }
+          { count: (if (> current-count u0) (- current-count u1) u0) }
+        )
+        (ok true)
+      )
+      ERR_ENDORSEMENT_NOT_FOUND
+    )
+  )
+)
+
+(define-read-only (verify-endorsement
+  (credential-id (string-ascii 64))
+  (endorser principal)
+)
+  (match (map-get? credential-endorsements { credential-id: credential-id, endorser: endorser })
+    endorsement-data
+    (if (and
+          (get is-active endorsement-data)
+          (> (get expires-at endorsement-data) stacks-block-height)
+        )
+      (match (map-get? credentials { credential-id: credential-id })
+        credential-data
+        (and
+          (not (get is-revoked credential-data))
+          (> (get expires-at credential-data) stacks-block-height)
+        )
+        false
+      )
+      false
+    )
+    false
+  )
+)
+
+(define-read-only (get-endorsement
+  (credential-id (string-ascii 64))
+  (endorser principal)
+)
+  (map-get? credential-endorsements { credential-id: credential-id, endorser: endorser })
+)
+
+(define-read-only (has-endorsed
+  (endorser principal)
+  (credential-id (string-ascii 64))
+)
+  (match (map-get? endorser-endorsements { endorser: endorser, credential-id: credential-id })
+    record (get exists record)
+    false
+  )
+)
+
+(define-read-only (get-endorsements-count (endorser principal))
+  (map-get? endorsements-count { endorser: endorser })
+)
